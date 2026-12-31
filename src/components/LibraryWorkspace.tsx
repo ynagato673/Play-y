@@ -13,6 +13,7 @@ interface LibraryWorkspaceProps {
   onRemoveCustomStream: (id: string) => void;
   onExportBackup: () => void;
   onImportBackup: (file: File) => void;
+  onOpenMedia: () => void;
 }
 
 function formatTime(sec: number): string {
@@ -32,6 +33,7 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
   onRemoveCustomStream,
   onExportBackup,
   onImportBackup,
+  onOpenMedia,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -41,22 +43,30 @@ export const LibraryWorkspace: React.FC<LibraryWorkspaceProps> = ({
         <div>
           <p className="text-xs text-slate-400 mb-2">Sincronización local</p>
           <h2 className="font-display text-3xl font-semibold tracking-tight text-white">
-            Biblioteca 8K y marcadores
+            Mis videos y biblioteca
           </h2>
           <p className="text-sm text-slate-400 mt-2 max-w-xl leading-relaxed">
-            Tu progreso, marcadores y preferencias ópticas se guardan localmente en este navegador. Exporta o importa una copia cuando cambies de equipo.
+            Carga todos los videos de tu teléfono o carpetas completas y reprodúcelos con refracción Liquid Glass 360° en vertical u horizontal.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenMedia}
+            className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[#F4F6F9] text-[#050608] hover:bg-white transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            Añadir mis videos
+          </button>
           <PWAInstallButton />
           <a
             href="/api/download-app"
             download="play-y-android-project.zip"
-            className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[#F4F6F9] text-[#050608] hover:bg-white transition-colors whitespace-nowrap"
+            className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium bg-white/[0.06] text-slate-200 border border-white/12 hover:bg-white/[0.12] transition-colors whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5" />
-            Descargar proyecto APK (.zip)
+            Descargar proyecto APK
           </a>
           <button
             type="button"

@@ -127,3 +127,28 @@ textarea:focus-visible {
   perspective: 1400px;
   transform-style: preserve-3d;
 }
+
+/* Smooth Android touch scrolling & landscape fullscreen support */
+html,
+body {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
+.landscape-cinema-active {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  min-height: 100dvh !important;
+  border-radius: 0 !important;
+  z-index: 60 !important;
+  aspect-ratio: auto !important;
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .hide-short-landscape {
+    display: none !important;
+  }
+}

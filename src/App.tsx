@@ -11,6 +11,7 @@ import {
   Move,
   Pause,
   Play,
+  RectangleHorizontal,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
@@ -24,7 +25,7 @@ import { OpticalLabPanel } from './components/OpticalLabPanel';
 import { SubtitlesWorkspace } from './components/SubtitlesWorkspace';
 import { VoiceGesturesWorkspace } from './components/VoiceGesturesWorkspace';
 import { LibraryWorkspace } from './components/LibraryWorkspace';
-import { OpenMediaModal } from './components/OpenMediaModal';
+import { OpenMediaModal, buildLocalMediaItem } from './components/OpenMediaModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { SHOWCASE_MEDIA } from './lib/mediaLibrary';
 import { loadStoredState, saveStoredState } from './lib/storage';
@@ -62,6 +63,9 @@ export default function App() {
   const [showOpenModal, setShowOpenModal] = useState<boolean>(false);
   const [spatialMode, setSpatialMode] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [landscapeMode, setLandscapeMode] = useState<boolean>(false);
+  const [controlsVisible, setControlsVisible] = useState<boolean>(true);
+  const [videoCorsFallback, setVideoCorsFallback] = useState<boolean>(false);
   const [toast, setToast] = useState<string>('');
   const [voiceLang, setVoiceLang] = useState<'es-ES' | 'en-US'>('es-ES');
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
@@ -71,24 +75,27 @@ export default function App() {
   const [cameraGesturesEnabled, setCameraGesturesEnabled] = useState<boolean>(false);
   const [arStream, setArStream] = useState<MediaStream | null>(null);
 
-  // Spatial parallax pointer offset (-1..1)
-  const [pointerOffset, setPointerOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  // Zero-re-render pointer ref for 60fps WebGL parallax & spatial tilt
+  const pointerRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const controlsTimerRef = useRef<number | null>(null);
+  const loupeRafRef = useRef<number | null>(null);
 
   // Draggable Liquid Glass Optical Loupe position (normalized fraction inside stage)
   const [loupePos, setLoupePos] = useState<{ x: number; y: number }>({ x: 0.72, y: 0.34 });
+  const loupeLivePosRef = useRef<{ x: number; y: number }>({ x: 0.72, y: 0.34 });
   const loupeDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
 
   // Air swipe gesture tracking
   const swipeRef = useRef<{ startX: number; startY: number; moved: boolean } | null>(null);
 
-  // Refs for DOM-to-WebGL 360° Liquid Glass rectangle sync
+  // Refs for DOM-to-WebGL 360° Liquid Glass rectangle sync (zero React re-renders!)
   const stageRef = useRef<HTMLDivElement | null>(null);
   const deckRef = useRef<HTMLDivElement | null>(null);
   const subtitleRef = useRef<HTMLDivElement | null>(null);
   const loupeRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const [glassRects, setGlassRects] = useState<GlassRectUniform[]>([]);
+  const glassRectsRef = useRef<GlassRectUniform[]>([]);
 
   // Combine showcase + local/custom streams (note: blob URLs are session-scoped)
   const [sessionMedia, setSessionMedia] = useState<MediaItem[]>([]);
@@ -180,7 +187,7 @@ export default function App() {
     } else {
       v.pause();
     }
-  }, [isRealVideo, isPlaying, volume, muted, playbackRate, activeMedia.videoUrl]);
+  }, [isRealVideo, isPlaying, volume, muted, playbackRate, activeMedia.videoUrl, videoCorsFallback]);
 
   // Stop AR camera stream cleanly on unmount or when both AR & camera gestures are off
   const ensureCameraStream = useCallback(async (): Promise<MediaStream | null> => {
@@ -296,7 +303,7 @@ export default function App() {
       });
     }
 
-    setGlassRects(next);
+    glassRectsRef.current = next;
   }, [stored.opticalSettings.cornerRadius, stored.opticalSettings.showLoupe]);
 
   useLayoutEffect(() => {
@@ -308,11 +315,13 @@ export default function App() {
     if (subtitleRef.current) ro.observe(subtitleRef.current);
     if (loupeRef.current) ro.observe(loupeRef.current);
     window.addEventListener('resize', measureGlassRects);
+    window.addEventListener('orientationchange', measureGlassRects);
     return () => {
       ro.disconnect();
       window.removeEventListener('resize', measureGlassRects);
+      window.removeEventListener('orientationchange', measureGlassRects);
     };
-  }, [activeSection, measureGlassRects, currentCue, stored.opticalSettings.showLoupe, stored.opticalSettings.cornerRadius, loupePos, isFullscreen]);
+  }, [activeSection, measureGlassRects, currentCue, stored.opticalSettings.showLoupe, stored.opticalSettings.cornerRadius, loupePos, isFullscreen, landscapeMode]);
 
   // Actions
   const seekTo = useCallback(
@@ -350,21 +359,91 @@ export default function App() {
     [allMedia, activeMedia.id, selectMedia, notify]
   );
 
+  const revealControls = useCallback(() => {
+    setControlsVisible(true);
+    if (controlsTimerRef.current) window.clearTimeout(controlsTimerRef.current);
+    if (landscapeMode || isFullscreen) {
+      controlsTimerRef.current = window.setTimeout(() => {
+        if (isPlaying) setControlsVisible(false);
+      }, 3400);
+    }
+  }, [landscapeMode, isFullscreen, isPlaying]);
+
+  useEffect(() => {
+    if (!landscapeMode && !isFullscreen) {
+      setControlsVisible(true);
+      if (controlsTimerRef.current) window.clearTimeout(controlsTimerRef.current);
+    } else {
+      revealControls();
+    }
+  }, [landscapeMode, isFullscreen, revealControls]);
+
+  const toggleLandscape = useCallback(async () => {
+    const next = !landscapeMode;
+    setLandscapeMode(next);
+    soundEngine.playModeShift(next);
+    const orientation = screen.orientation as unknown as {
+      lock?: (mode: string) => Promise<void>;
+      unlock?: () => void;
+    };
+
+    if (next) {
+      try {
+        await stageRef.current?.requestFullscreen?.();
+      } catch {
+        // Fallback smoothly to CSS landscape-cinema-active fullscreen
+      }
+      try {
+        await orientation?.lock?.('landscape');
+      } catch {
+        // Supported mainly on installed Android/PWA/APK WebView
+      }
+      notify('Vista horizontal activada');
+    } else {
+      try {
+        orientation?.unlock?.();
+      } catch {
+        // ignore
+      }
+      if (document.fullscreenElement) {
+        await document.exitFullscreen?.().catch(() => {});
+      }
+    }
+  }, [landscapeMode, notify]);
+
   const toggleFullscreen = useCallback(() => {
     const el = stageRef.current;
     if (!el) return;
     if (!document.fullscreenElement) {
-      void el.requestFullscreen?.().catch(() => {});
+      void el.requestFullscreen?.().catch(() => {
+        setLandscapeMode((v) => !v);
+      });
     } else {
       void document.exitFullscreen?.().catch(() => {});
+      setLandscapeMode(false);
     }
   }, []);
 
   useEffect(() => {
-    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const onFs = () => {
+      const fs = Boolean(document.fullscreenElement);
+      setIsFullscreen(fs);
+      if (!fs) {
+        const orientation = screen.orientation as unknown as { unlock?: () => void };
+        try {
+          orientation?.unlock?.();
+        } catch {
+          // ignore
+        }
+      }
+    };
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
+
+  useEffect(() => {
+    setVideoCorsFallback(false);
+  }, [activeMedia.id]);
 
   const updateOptics = useCallback((next: OpticalSettings) => {
     setStored((prev) => ({ ...prev, opticalSettings: next }));
@@ -519,44 +598,56 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [currentTime, duration, seekTo, toggleFullscreen, notify]);
 
-  // Dragging the Optical Liquid Glass Loupe
+  // Smooth zero-re-render dragging of the Optical Liquid Glass Loupe
   const onLoupePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     loupeDragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: loupePos.x,
-      origY: loupePos.y,
+      origX: loupeLivePosRef.current.x,
+      origY: loupeLivePosRef.current.y,
     };
   };
 
   const onLoupePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!loupeDragRef.current || !stageRef.current) return;
+    if (!loupeDragRef.current || !stageRef.current || !loupeRef.current) return;
     e.stopPropagation();
     const sRect = stageRef.current.getBoundingClientRect();
     const dx = (e.clientX - loupeDragRef.current.startX) / sRect.width;
     const dy = (e.clientY - loupeDragRef.current.startY) / sRect.height;
-    setLoupePos({
-      x: Math.max(0.14, Math.min(0.86, loupeDragRef.current.origX + dx)),
-      y: Math.max(0.18, Math.min(0.72, loupeDragRef.current.origY + dy)),
-    });
-    measureGlassRects();
+    const nx = Math.max(0.14, Math.min(0.86, loupeDragRef.current.origX + dx));
+    const ny = Math.max(0.18, Math.min(0.72, loupeDragRef.current.origY + dy));
+    loupeLivePosRef.current = { x: nx, y: ny };
+    loupeRef.current.style.left = `${nx * 100}%`;
+    loupeRef.current.style.top = `${ny * 100}%`;
+    if (loupeRafRef.current === null) {
+      loupeRafRef.current = requestAnimationFrame(() => {
+        loupeRafRef.current = null;
+        measureGlassRects();
+      });
+    }
   };
 
   const onLoupePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (loupeDragRef.current) {
       e.stopPropagation();
       loupeDragRef.current = null;
+      setLoupePos({ ...loupeLivePosRef.current });
     }
   };
 
-  // Pointer parallax & Air Swipe Gestures on stage
+  // Pointer parallax & Air Swipe Gestures on stage (zero React re-render on move!)
   const onStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const sRect = e.currentTarget.getBoundingClientRect();
     const nx = ((e.clientX - sRect.left) / sRect.width) * 2 - 1;
     const ny = ((e.clientY - sRect.top) / sRect.height) * 2 - 1;
-    setPointerOffset({ x: nx, y: ny });
+    pointerRef.current.x = nx;
+    pointerRef.current.y = ny;
+
+    if (spatialMode && stageRef.current) {
+      stageRef.current.style.transform = `rotateX(${(-ny * 3.8).toFixed(2)}deg) rotateY(${(nx * 4.8).toFixed(2)}deg)`;
+    }
 
     if (swipeRef.current && Math.hypot(e.clientX - swipeRef.current.startX, e.clientY - swipeRef.current.startY) > 16) {
       swipeRef.current.moved = true;
@@ -564,6 +655,7 @@ export default function App() {
   };
 
   const onStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    revealControls();
     if ((e.target as HTMLElement).closest('button, input, aside, [data-loupe]')) return;
     swipeRef.current = { startX: e.clientX, startY: e.clientY, moved: false };
   };
@@ -602,47 +694,36 @@ export default function App() {
     }
   };
 
-  // Add local file or stream URL
-  const handleAddMedia = (item: MediaItem) => {
-    if (item.sourceKind === 'local-file') {
-      setSessionMedia((prev) => [item, ...prev]);
-    } else {
+  // Add one or multiple local video files or streams
+  const handleAddMediaList = (items: MediaItem[]) => {
+    if (items.length === 0) return;
+    const locals = items.filter((i) => i.sourceKind === 'local-file');
+    const streams = items.filter((i) => i.sourceKind !== 'local-file');
+
+    if (locals.length > 0) {
+      setSessionMedia((prev) => [...locals, ...prev]);
+    }
+    if (streams.length > 0) {
       setStored((prev) => ({
         ...prev,
-        customStreams: [item, ...prev.customStreams],
+        customStreams: [...streams, ...prev.customStreams],
       }));
     }
-    selectMedia(item.id, 0);
-    notify(`Cargado: ${item.title}`);
+
+    const first = items[0];
+    selectMedia(first.id, 0);
+    notify(items.length === 1 ? `Cargado: ${first.title}` : `${items.length} videos añadidos a play y`);
   };
 
-  // Drag-and-drop video file directly onto player stage
+  // Drag-and-drop one or multiple video files directly onto player stage
   const handleDropFile = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (!file || !file.type.startsWith('video/')) return;
-    const blobUrl = URL.createObjectURL(file);
-    const cleanTitle = file.name.replace(/\.[^.]+$/, '');
-    handleAddMedia({
-      id: `local-${Date.now()}`,
-      title: cleanTitle,
-      director: 'Archivo local',
-      category: 'Reproducción directa',
-      year: String(new Date().getFullYear()),
-      resolutionLabel: 'Auto-detección',
-      codecLabel: file.name.split('.').pop()?.toUpperCase() || 'VIDEO',
-      fps: 60,
-      audioLabel: 'Estéreo / Espacial',
-      duration: 60,
-      description: 'Video cargado mediante arrastrar y soltar.',
-      sourceKind: 'local-file',
-      posterUrl: '/src/assets/images/cinema_orbital_station_1798678402702.jpg',
-      videoUrl: blobUrl,
-      accentHex: '#7DD3FC',
-      motionPreset: 'orbit-pan',
-      subtitles: [],
-    });
+    const files = Array.from(e.dataTransfer.files || []).filter(
+      (f) => f.type.startsWith('video/') || /\.(mp4|mkv|webm|mov|avi|m4v|3gp|ts|ogg)$/i.test(f.name)
+    );
+    if (files.length === 0) return;
+    handleAddMediaList(files.map((f, i) => buildLocalMediaItem(f, i)));
   };
 
   const handleAddBookmark = () => {
@@ -697,25 +778,24 @@ export default function App() {
     { id: 'controls', label: 'Voz y Gestos' },
   ];
 
-  const spatialTiltStyle = spatialMode
-    ? {
-        transform: `rotateX(${(-pointerOffset.y * 4.5).toFixed(2)}deg) rotateY(${(pointerOffset.x * 5.5).toFixed(2)}deg)`,
-        transition: 'transform 160ms ease-out',
-      }
-    : undefined;
-
   return (
     <div className="min-h-screen bg-[#050608] text-[#F4F6F9] flex flex-col">
-      {/* Hidden native <video> element sampled directly by WebGL for local files & streams */}
-      {isRealVideo && (
+      {/* Native <video> element sampled by WebGL (or shown directly if remote host blocks CORS) */}
+      {isRealVideo && !videoCorsFallback && (
         <video
           ref={videoRef}
           src={activeMedia.videoUrl}
-          crossOrigin="anonymous"
+          crossOrigin={activeMedia.sourceKind === 'local-file' ? undefined : 'anonymous'}
           playsInline
           onLoadedMetadata={(e) => {
             const v = e.currentTarget;
             if (Number.isFinite(v.duration) && v.duration > 0) setDuration(v.duration);
+            if (v.videoWidth > 0 && v.videoHeight > 0 && activeMedia.sourceKind === 'local-file') {
+              const resStr = `${v.videoWidth} × ${v.videoHeight}`;
+              setSessionMedia((prev) =>
+                prev.map((m) => (m.id === activeMedia.id ? { ...m, resolutionLabel: resStr, duration: v.duration || m.duration } : m))
+              );
+            }
           }}
           onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
           onEnded={() => setIsPlaying(false)}
@@ -817,30 +897,56 @@ export default function App() {
                 onDragLeave={() => setIsDragOver(false)}
                 onDrop={handleDropFile}
                 style={{
-                  borderRadius: `${stored.opticalSettings.cornerRadius}px`,
-                  ...spatialTiltStyle,
+                  borderRadius: landscapeMode ? '0px' : `${stored.opticalSettings.cornerRadius}px`,
                 }}
-                className={`relative w-full aspect-[16/9] max-h-[calc(100vh-148px)] min-h-[420px] overflow-hidden bg-[#070A10] select-none shadow-[0_32px_90px_rgba(0,0,0,0.65)] ${
-                  isDragOver ? 'ring-2 ring-sky-300' : ''
-                }`}
+                className={`relative w-full aspect-[16/9] max-h-[calc(100vh-148px)] min-h-[300px] sm:min-h-[420px] overflow-hidden bg-[#070A10] select-none shadow-[0_32px_90px_rgba(0,0,0,0.65)] ${
+                  landscapeMode ? 'landscape-cinema-active' : ''
+                } ${isDragOver ? 'ring-2 ring-sky-300' : ''}`}
               >
-                {/* TRUE WebGL 360° Liquid Glass Edge Refraction Engine */}
-                <LiquidGlassViewport
-                  media={activeMedia}
-                  isPlaying={isPlaying}
-                  currentTime={currentTime}
-                  optics={stored.opticalSettings}
-                  glassRects={glassRects}
-                  videoElement={videoRef.current}
-                  useVideoTexture={isRealVideo}
-                  arCameraActive={arCameraActive}
-                  arStream={arStream}
-                  pointerOffset={pointerOffset}
-                />
+                {/* Native <video> fallback if remote stream forbids WebGL CORS sampling */}
+                {isRealVideo && videoCorsFallback ? (
+                  <video
+                    ref={videoRef}
+                    src={activeMedia.videoUrl}
+                    playsInline
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      if (Number.isFinite(v.duration) && v.duration > 0) setDuration(v.duration);
+                    }}
+                    onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                    onEnded={() => setIsPlaying(false)}
+                    className="absolute inset-0 w-full h-full object-contain bg-black"
+                  />
+                ) : (
+                  <LiquidGlassViewport
+                    media={activeMedia}
+                    isPlaying={isPlaying}
+                    currentTime={currentTime}
+                    optics={stored.opticalSettings}
+                    glassRectsRef={glassRectsRef}
+                    pointerRef={pointerRef}
+                    videoElement={videoRef.current}
+                    useVideoTexture={isRealVideo}
+                    arCameraActive={arCameraActive}
+                    arStream={arStream}
+                    onVideoTextureBlocked={() => {
+                      setVideoCorsFallback(true);
+                      notify('Reproduciendo video con decodificador nativo para máxima fluidez');
+                    }}
+                  />
+                )}
 
                 {/* Gentle top-left cinema scrim for title & crisp metadata */}
-                <div className="pointer-events-none absolute top-0 left-0 right-0 h-32 bg-gradient-to-b from-black/68 via-black/28 to-transparent" />
-                <div className="pointer-events-none absolute top-6 left-7 right-7 flex items-start justify-between gap-6">
+                <div
+                  className={`pointer-events-none absolute top-0 left-0 right-0 h-28 bg-gradient-to-b from-black/70 via-black/28 to-transparent transition-opacity duration-300 ${
+                    controlsVisible ? 'opacity-100' : 'opacity-0'
+                  }`}
+                />
+                <div
+                  className={`pointer-events-none absolute top-4 sm:top-6 left-5 sm:left-7 right-5 sm:right-7 flex items-start justify-between gap-4 transition-opacity duration-300 ${
+                    controlsVisible ? 'opacity-100' : 'opacity-0'
+                  }`}
+                >
                   <div>
                     <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-white drop-shadow-sm">
                       {activeMedia.title}
@@ -905,7 +1011,7 @@ export default function App() {
                       transform: 'translate(-50%, -50%)',
                       borderRadius: `${stored.opticalSettings.cornerRadius}px`,
                     }}
-                    className="hidden sm:flex flex-col justify-between absolute z-20 w-[236px] h-[164px] cursor-grab active:cursor-grabbing touch-none border border-white/25 shadow-[0_12px_40px_rgba(0,0,0,0.3)]"
+                    className="hide-short-landscape hidden sm:flex flex-col justify-between absolute z-20 w-[236px] h-[164px] cursor-grab active:cursor-grabbing touch-none border border-white/25 shadow-[0_12px_40px_rgba(0,0,0,0.3)]"
                     aria-label="Lente óptico Liquid Glass 360° arrastrable"
                   >
                     <div className="flex items-center justify-between px-3.5 pt-2.5 text-[11px] text-white/85 drop-shadow">
@@ -927,7 +1033,9 @@ export default function App() {
                 {currentCue && (
                   <div
                     ref={subtitleRef}
-                    className="absolute left-1/2 -translate-x-1/2 bottom-[132px] sm:bottom-[128px] z-20 max-w-[min(760px,88%)] rounded-[20px] px-6 py-3 text-center border border-white/18 pointer-events-none"
+                    className={`absolute left-1/2 -translate-x-1/2 z-20 max-w-[min(760px,88%)] rounded-[20px] px-5 sm:px-6 py-2.5 sm:py-3 text-center border border-white/18 pointer-events-none transition-all duration-300 ${
+                      controlsVisible ? 'bottom-[120px] sm:bottom-[128px]' : 'bottom-6'
+                    }`}
                   >
                     <p className="text-sm sm:text-base font-medium text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.8)] leading-snug">
                       {currentCue.original}
@@ -946,7 +1054,9 @@ export default function App() {
                   style={{
                     borderRadius: `${Math.min(28, stored.opticalSettings.cornerRadius)}px`,
                   }}
-                  className="liquid-glass-dom-shell absolute left-1/2 -translate-x-1/2 bottom-5 sm:bottom-6 z-20 w-[min(920px,calc(100%-2.5rem))] px-5 sm:px-6 pt-3.5 pb-3.5 border border-white/22"
+                  className={`liquid-glass-dom-shell absolute left-1/2 -translate-x-1/2 bottom-3 sm:bottom-6 z-20 w-[min(920px,calc(100%-1.5rem))] sm:w-[min(920px,calc(100%-2.5rem))] px-4 sm:px-6 pt-3 pb-3 sm:pt-3.5 sm:pb-3.5 border border-white/22 transition-opacity duration-300 ${
+                    controlsVisible ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+                  }`}
                 >
                   {/* Timeline scrubber */}
                   <div className="flex items-center gap-3 mb-2.5">
@@ -1149,6 +1259,18 @@ export default function App() {
 
                       <button
                         type="button"
+                        onClick={() => void toggleLandscape()}
+                        title="Modo horizontal"
+                        aria-label="Alternar vista horizontal"
+                        className={`p-2 rounded-xl transition-colors cursor-pointer ${
+                          landscapeMode ? 'bg-sky-300/28 text-sky-100' : 'text-white/85 hover:text-white hover:bg-white/12'
+                        }`}
+                      >
+                        <RectangleHorizontal className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={toggleFullscreen}
                         title="Pantalla completa"
                         aria-label="Pantalla completa"
@@ -1253,6 +1375,7 @@ export default function App() {
             }}
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
+            onOpenMedia={() => setShowOpenModal(true)}
           />
         )}
 
@@ -1331,7 +1454,7 @@ export default function App() {
       {showOpenModal && (
         <OpenMediaModal
           onClose={() => setShowOpenModal(false)}
-          onAddMedia={handleAddMedia}
+          onAddMediaList={handleAddMediaList}
         />
       )}
 
