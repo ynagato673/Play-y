@@ -1,0 +1,6 @@
+{
+  "name": "Aether Glass",
+  "description": "Reproductor de video futurista con refracción óptica Liquid Glass 360°, controles holográficos, modo AR inmersivo, gestos en el aire, audio espacial y subtítulos inteligentes con traducción simultánea.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

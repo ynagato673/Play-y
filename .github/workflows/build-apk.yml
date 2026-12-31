@@ -1,0 +1,142 @@
+name: Compilar play-y.apk
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    name: Generar play-y.apk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Configurar Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar dependencias y compilar web (dist)
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm run build
+
+      - name: Instalar Capacitor 7 y crear proyecto Android
+        run: |
+          npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+
+      - name: Aplicar logo oficial "play y", nombre y permisos Android
+        run: |
+          # Copiar iconos en todas las densidades
+          for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            DEST="android/app/src/main/res/mipmap-${density}"
+            mkdir -p "$DEST"
+            if [ -f "android-icons/mipmap-${density}/ic_launcher.png" ]; then
+              cp "android-icons/mipmap-${density}/ic_launcher.png" "$DEST/ic_launcher.png"
+              cp "android-icons/mipmap-${density}/ic_launcher.png" "$DEST/ic_launcher_round.png"
+            fi
+            if [ -f "android-icons/mipmap-${density}/ic_launcher_foreground.png" ]; then
+              cp "android-icons/mipmap-${density}/ic_launcher_foreground.png" "$DEST/ic_launcher_foreground.png"
+            fi
+          done
+
+          # Fondo solido oscuro #050608 para icono adaptativo (Android 8+)
+          mkdir -p android/app/src/main/res/values
+          cat > android/app/src/main/res/values/ic_launcher_background.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#050608</color>
+          </resources>
+          EOF
+
+          # XML de icono adaptativo apuntando a nuestro foreground y fondo
+          mkdir -p android/app/src/main/res/mipmap-anydpi-v26
+          cat > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background"/>
+              <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+          cp android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+
+          # Asegurar nombre "play y" y permisos de camara/microfono para AR y voz
+          python3 - << 'PY'
+          import os
+
+          strings_path = "android/app/src/main/res/values/strings.xml"
+          if os.path.isfile(strings_path):
+              with open(strings_path, "r", encoding="utf-8") as f:
+                  content = f.read()
+              import re
+              content = re.sub(r'(<string name="app_name">).*?(</string>)', r'\1play y\2', content)
+              content = re.sub(r'(<string name="title_activity_main">).*?(</string>)', r'\1play y\2', content)
+              with open(strings_path, "w", encoding="utf-8") as f:
+                  f.write(content)
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          if os.path.isfile(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  m = f.read()
+              perms = [
+                  '<uses-permission android:name="android.permission.CAMERA" />',
+                  '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+                  '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+                  '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+                  '<uses-feature android:name="android.hardware.microphone" android:required="false" />',
+              ]
+              to_add = [p for p in perms if p not in m]
+              if to_add and "</manifest>" in m:
+                  m = m.replace("</manifest>", "    " + "\n    ".join(to_add) + "\n</manifest>")
+                  with open(manifest_path, "w", encoding="utf-8") as f:
+                      f.write(m)
+          PY
+
+      - name: Sincronizar recursos web en Android
+        run: npx cap sync android
+
+      - name: Compilar play-y.apk (debug instalable)
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "sdk.dir=$SDK_DIR" > android/local.properties
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk ../play-y.apk
+          ls -lh ../play-y.apk
+
+      - name: Publicar play-y.apk directo en Releases (descarga sin zip)
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: play-y-latest
+          name: play y — APK Android
+          body: Descarga directamente el archivo `play-y.apk` para instalarlo en tu teléfono Android.
+          files: play-y.apk
+
+      - name: Guardar artefacto play-y.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: play-y-apk
+          path: play-y.apk
+          if-no-files-found: error
